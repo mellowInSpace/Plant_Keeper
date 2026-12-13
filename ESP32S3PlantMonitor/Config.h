@@ -16,19 +16,23 @@
 #define DEVICE_NAME     "P.I.X.A.L."  // shown in the serial log
 #define DEVICE_HOSTNAME "PIXAL"        // WiFi hostname: no dots (a DNS label)
 
-// --- Pins ---------------------------------------------------------------
-// Soil-sensor pins live in the plant table (Plants.cpp), one per plant,
-// all on ADC1 (GPIO 1-10) so they keep working while WiFi is on.
-#define LED_PIN          48
+// --- Pins (classic ESP32 / WROOM-32) ------------------------------------
+// Soil-sensor pins live in the plant table (Plants.cpp); all on ADC1
+// (GPIO 32-39) so they keep working while WiFi is on. NOTE: GPIO 6-11 are
+// reserved for the flash chip on this board and must never be used.
+
+// The classic ESP32 DevKit has no onboard RGB LED. This drives an OPTIONAL
+// external NeoPixel; with nothing attached the status colors just stay dark.
+#define LED_PIN          13
 
 // Two pumps, one per watering cycle (see CYCLES[] in Plants.cpp)
-#define PUMP_A_PIN        2   // Cycle A "moist": lychee + monstera
-#define PUMP_B_PIN        4   // Cycle B "dry":   poinsettia x2
+#define PUMP_A_PIN       25   // Cycle A "moist": lychee + monstera
+#define PUMP_B_PIN       26   // Cycle B "dry":   poinsettia x2
 
-#define WATER_LEVEL_PIN   5   // float switch, LOW = tank empty
+#define WATER_LEVEL_PIN  27   // float switch, LOW = tank empty
 
-#define I2C_SDA           8   // BME280 (shared air temperature + humidity)
-#define I2C_SCL           9
+#define I2C_SDA          21   // BME280 (shared air temperature + humidity)
+#define I2C_SCL          22
 
 // --- Shared environment comfort band (all plants share one air sensor) --
 #define TEMP_MIN         12.0   // degrees C
