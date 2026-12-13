@@ -4,17 +4,14 @@
 #include <Adafruit_BME280.h>
 
 Adafruit_BME280 bme;
-#include "Display.h"
-extern Display display;
+
 bool initSensors() {
     // I2C
-    display.showBoot("Init I2C...", true);
-    delay(400); 
+    Serial.println("[init] I2C...");
     Wire.begin(I2C_SDA, I2C_SCL);
 
     // BME280
-    display.showBoot("Init BME280...", true);
-    delay(400);
+    Serial.println("[init] BME280...");
     // Try BME280 address 0x76
     if (bme.begin(0x76, &Wire)) {
         Serial.println("BME280 found at 0x76");
@@ -25,14 +22,11 @@ bool initSensors() {
     }
     else {
         Serial.println("BME280 not found!");
-        display.showBoot("BME280 FAILED", false);
-        delay(1500);
         return false;
     }
 
     // ADC
-    display.showBoot("Init Soil/Water...", true);
-    delay(400);
+    Serial.println("[init] Soil/Water...");
     analogReadResolution(12);
     analogSetPinAttenuation(ADC_PIN, ADC_11db);
     pinMode(WATER_LEVEL_PIN, INPUT_PULLUP);

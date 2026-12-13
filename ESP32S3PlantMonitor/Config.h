@@ -13,7 +13,7 @@
   "https://plant-health-monitor-esp32-default-rtdb.europe-west1.firebasedatabase.app"
 
 // Device identity
-#define DEVICE_NAME     "P.I.X.A.L."  // shown on the display and serial log
+#define DEVICE_NAME     "P.I.X.A.L."  // shown in the serial log
 #define DEVICE_HOSTNAME "PIXAL"        // WiFi hostname: no dots (a DNS label)
 
 #define PLANT_ID "basil-1"
@@ -27,14 +27,6 @@
 
 #define I2C_SDA 8
 #define I2C_SCL 9
-
-// Display
-#define TFT_CS    10
-#define TFT_DC     7
-#define TFT_RST    6
-#define TFT_MOSI  11
-#define TFT_SCK   12
-#define TFT_MISO  13
 
 // Soil moisture calibration
 #define SOIL_DRY 2650
@@ -60,9 +52,7 @@
 // Timing
 #define SENSOR_INTERVAL 30000UL
 
-// Display
-#define SENSOR_SCREEN_MS 8000UL
-#define SCAN_SCREEN_MS 1500UL
+// How long each loop iteration pauses before polling again
 #define LOOP_INTERVAL 2000UL
 
 #endif

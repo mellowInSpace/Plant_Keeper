@@ -4,10 +4,8 @@
 #include "Led.h"
 #include "Sensors.h"
 #include "Firebase.h"
-#include "Display.h"
 #include <WiFi.h>
 unsigned long lastSensorSend = 0;
-Display display;
 
 // What Firebase said about the pump on the most recent poll.
 // This is for the serial log
@@ -30,6 +28,9 @@ unsigned long lastRemoteMs = 0;
 bool haveReading = false;
 
 String healthSlug = "";
+
+// The board has no screen; health is only logged and (later) published.
+enum class PlantState { HEALTHY, MODERATE_STRESSED, HIGH_STRESSED };
 
 
 PlantState plantStateFromSlug(const String& slug) {
@@ -84,20 +85,16 @@ const char* waterSourceName(WaterSource source) {
 void runPump(int seconds, WaterSource source) {
     if (isWaterTankEmpty()) {
         Serial.println("[pump] BLOCKED -- water tank is empty");
-        display.showTankEmptyWarning(3000);
         digitalWrite(RELAY_PUMP_PIN, LOW);
         return;
     }
     Serial.printf("[pump] ON for %d s -- requested by %s\n",
                   seconds, waterSourceName(source));
 
-    display.showPumping(seconds);
-
     digitalWrite(RELAY_PUMP_PIN, HIGH);
-    display.updateFor(seconds * 1000UL);
+    delay(seconds * 1000UL);
     digitalWrite(RELAY_PUMP_PIN, LOW);
 
-    display.clearOverride();
     Serial.println("[pump] OFF");
 
     lastWaterSource = source;
@@ -138,8 +135,7 @@ bool fallbackDue() {
 }
 
 
-// The face follows the backend's verdict. A failed read leaves the last one up
-// rather than reverting to a happy face the model never asked for.
+// The verdict the backend published. A failed read keeps whatever we had.
 void pollHealth() {
 
     String slug = checkHealthState();
@@ -150,11 +146,7 @@ void pollHealth() {
 
     healthSlug = slug;
 
-    PlantState state = plantStateFromSlug(slug);
-
-    display.setPlantState(state);
-
-    Serial.printf("[health] %s\n", plantStateName(state));
+    Serial.printf("[health] %s\n", plantStateName(plantStateFromSlug(slug)));
 }
 
 
@@ -195,38 +187,21 @@ void setup() {
     pinMode(RELAY_PUMP_PIN, OUTPUT);
     digitalWrite(RELAY_PUMP_PIN, LOW);
 
-    display.begin();
-    display.showBoot("Display ready", true);
-
     // Sensors
     while (!initSensors()) {
         Serial.println("Sensor initialization failed.");
         Serial.println("Retrying in 3 seconds...");
         setLED(255, 80, 0);
-        // Animates the startup bar while waiting, instead of freezing it
-        display.showBoot(
-            "Sensors not found",
-            false
-        );
-
-        display.updateFor(3000);
+        delay(3000);
     }
-    display.showBoot(
-        "Sensors ready",
-        true
-    );
-    delay(500);
-    // WiFi
+    Serial.println("Sensors ready");
 
-    display.showBoot("Connecting WiFi...", true, false);
+    // WiFi
+    Serial.println("Connecting WiFi...");
     initWiFi();
 
-    // Fetch the IP address and format it into a string
-    String ipStatus = "IP: " + WiFi.localIP().toString();
-
-    // Display the IP on the screen and hold it long enough to read
-    display.showBoot(ipStatus.c_str(), true);
-    delay(1000);
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP().toString());
 
     lastSensorSend = millis() - SENSOR_INTERVAL;
 
@@ -239,9 +214,7 @@ void loop() {
     // WiFi
     if (!isWiFiConnected()) {
         setLED(255, 0, 0);
-        display.showConnecting();
         initWiFi();
-        display.clearOverride();
     }
 
 
@@ -289,10 +262,6 @@ void loop() {
     ) {
         Serial.println("Reading sensors...");
 
-        // readSensors() only takes about 200 ms
-        display.showScanning();
-        display.updateFor(SCAN_SCREEN_MS);
-
         SensorData data = readSensors();
 
         // Must run before the report
@@ -300,9 +269,6 @@ void loop() {
         haveReading = true;
 
         logSensorReport(data);
-
-        // Show what was just measured, then fall back to the face on its own.
-        display.showSensors(data, SENSOR_SCREEN_MS);
 
         // Blue LED while sending
         setLED(0, 0, 255);
@@ -314,7 +280,5 @@ void loop() {
     // Health
     pollHealth();
 
-    display.setSystemStatus(lastSensorSend);
-    // Keeps the screen animating instead of freezing on one frame.
-    display.updateFor(LOOP_INTERVAL);
+    delay(LOOP_INTERVAL);
 }
