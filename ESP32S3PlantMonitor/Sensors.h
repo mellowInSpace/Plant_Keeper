@@ -2,20 +2,23 @@
 #define SENSORS_H
 
 #include <Arduino.h>
+#include "Plants.h"
 
-struct SensorData {
+// One shared air/environment reading (BME280 + float switch).
+struct EnvReading {
     float temperature;
     float humidity;
     float pressure;
-    float soilMoisture;
-    int soilRaw;
-    bool waterTankEmpty;
-
+    bool  waterTankEmpty;
 };
 
 bool initSensors();
 
-SensorData readSensors();
+EnvReading readEnvironment();
+
+// Calibrated soil moisture % for one plant; `raw` returns the raw ADC value.
+float readPlantMoisture(const PlantConfig& plant, int& raw);
+
 bool isWaterTankEmpty();
 
 #endif

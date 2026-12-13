@@ -16,43 +16,62 @@
 #define DEVICE_NAME     "P.I.X.A.L."  // shown in the serial log
 #define DEVICE_HOSTNAME "PIXAL"        // WiFi hostname: no dots (a DNS label)
 
-#define PLANT_ID "basil-1"
+// --- Pins ---------------------------------------------------------------
+// Soil-sensor pins live in the plant table (Plants.cpp), one per plant,
+// all on ADC1 (GPIO 1-10) so they keep working while WiFi is on.
+#define LED_PIN          48
 
-// Pins
-#define LED_PIN 48
-#define ADC_PIN 1
-#define RELAY_PUMP_PIN 2
-// GPIO 4 was the grow-light relay; freed up here, reused as pump #2 in Phase 1
-#define WATER_LEVEL_PIN 5
+// Two pumps, one per watering cycle (see CYCLES[] in Plants.cpp)
+#define PUMP_A_PIN        2   // Cycle A "moist": lychee + monstera
+#define PUMP_B_PIN        4   // Cycle B "dry":   poinsettia x2
 
-#define I2C_SDA 8
-#define I2C_SCL 9
+#define WATER_LEVEL_PIN   5   // float switch, LOW = tank empty
 
-// Soil moisture calibration
-#define SOIL_DRY 2650
-#define SOIL_WET 950
+#define I2C_SDA           8   // BME280 (shared air temperature + humidity)
+#define I2C_SCL           9
 
-// Comfortable ranges for the plant
-#define MOISTURE_HEALTHY_MIN  40.0   // %
-// Basil base temp ~10.9-12.1 C, optimal MDT 32.6-35.5 C: doi.org/10.1371/journal.pone.0294905
-#define TEMP_MIN              12.0   // degrees C
-#define TEMP_MAX              35.0
+// --- Shared environment comfort band (all plants share one air sensor) --
+#define TEMP_MIN         12.0   // degrees C
+#define TEMP_MAX         35.0
 
-// Watering. THIS FILE IS THE SINGLE SOURCE OF TRUTH
-#define WATERING_THRESHOLD    40.0
-#define WATERING_PUMP_SECONDS 2
+// --- Watering -----------------------------------------------------------
+// Per-plant moisture thresholds live in the plant table (Plants.cpp).
+// These are the shared pump settings.
+#define WATERING_PUMP_SECONDS 2    // default run if a request gives no duration
+#define PUMP_MIN_SECONDS      1
+#define PUMP_MAX_SECONDS     30
 
-// Standalone fallback watering
-#define FALLBACK_ENABLED  1
-#define FALLBACK_GRACE_MS 180000UL   // 3 minutes of unbroken dryness
+// --- Watering safety caps (per cycle, enforced on EVERY pump run) --------
+// Backstop against a stuck sensor, a bug, or an abusive Firebase trigger
+// overwatering a plant or draining the reservoir. Counters live in flash, so
+// they survive reboots. The values below are bench-test friendly; TIGHTEN for
+// the real 3-month run -- suggested DAILY_CAP_SECONDS 30-60, MIN_WATER_GAP_SEC
+// 1800-3600. Tune the cap to your pump's flow rate and reservoir size.
+#define DAILY_CAP_SECONDS   120      // max total pump-seconds per cycle per rolling 24 h
+#define MIN_WATER_GAP_SEC    60UL    // min seconds between waterings of one cycle
 
 // Local time zone for timestamps. Accounts for Germany's DST rules
 #define TZ_GERMANY "CET-1CEST,M3.5.0,M10.5.0/3"
 
-// Timing
-#define SENSOR_INTERVAL 30000UL
+// --- Network resilience -------------------------------------------------
+// WiFi connect attempts are time-bounded so a down network never freezes the
+// board; the control loop keeps running offline and retries periodically.
+#define WIFI_CONNECT_TIMEOUT_MS 20000UL  // give up a connect attempt after 20 s
+#define WIFI_RETRY_INTERVAL     30000UL  // wait 30 s between reconnect attempts
+#define FIREBASE_TIMEOUT_MS      4000    // per HTTP request (connect + read)
+
+// Hardware watchdog: reboot if the loop ever hangs. Must exceed the longest
+// blocking call (a pump run, PUMP_MAX_SECONDS).
+#define WATCHDOG_TIMEOUT_S         60
+
+// --- Timing -------------------------------------------------------------
+// Real deployment uses 30 min (Phase 3). Kept short here for bench testing.
+#define SENSOR_INTERVAL  30000UL      // 30 s  (-> 1800000UL = 30 min later)
+
+// How often to poll Firebase for a manual pump request
+#define PUMP_POLL_INTERVAL 10000UL    // 10 s
 
 // How long each loop iteration pauses before polling again
-#define LOOP_INTERVAL 2000UL
+#define LOOP_INTERVAL    2000UL
 
 #endif

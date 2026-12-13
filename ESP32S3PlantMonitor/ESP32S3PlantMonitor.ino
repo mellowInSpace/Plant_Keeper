@@ -1,284 +1,219 @@
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 
 #include "Config.h"
+#include "Plants.h"
 #include "Led.h"
 #include "Sensors.h"
 #include "Firebase.h"
+#include "Watering.h"
 #include <WiFi.h>
+
+// ---------------------------------------------------------------------------
+// Phase 1: the firmware "core".
+//
+// This reads all four plants and the shared air sensor, publishes everything
+// to Firebase, and runs either pump on a manual request from the dashboard.
+// It does NOT yet decide on its own when to water -- the cross-plant
+// arbitration and safety logic (including the daily water cap) come in Phase 2.
+//
+// Resilience: sensing always runs, even with no WiFi; network work is
+// best-effort and time-bounded, and a hardware watchdog reboots on any hang.
+// ---------------------------------------------------------------------------
+
 unsigned long lastSensorSend = 0;
+unsigned long lastPumpPoll   = 0;
+unsigned long lastWifiTry    = 0;
 
-// What Firebase said about the pump on the most recent poll.
-// This is for the serial log
-bool lastPumpTrigger = false;
-
-// Who last asked for water, so the log can say what is actually in charge.
-enum class WaterSource { NONE, REMOTE, FALLBACK };
-
-WaterSource lastWaterSource = WaterSource::NONE;
-unsigned long lastWaterMs = 0;
-
-// When the soil first dropped below WATERING_THRESHOLD and stayed there
-unsigned long dryStartMs = 0; // 0 means "not currently dry"
-
-// When the board last saw someone else set the pump flag.
-// Proof the backend is alive (0 means it's not)
-unsigned long lastRemoteMs = 0;
-
-// False until this session has actually measured the soil.
-bool haveReading = false;
-
-String healthSlug = "";
-
-// The board has no screen; health is only logged and (later) published.
-enum class PlantState { HEALTHY, MODERATE_STRESSED, HIGH_STRESSED };
+// Static config + stale-trigger clearing, done once after the first time we
+// get online (which may be later than boot if WiFi starts down).
+bool bootSyncDone = false;
 
 
-PlantState plantStateFromSlug(const String& slug) {
-
-    if (slug == "moderate_stress") {
-        return PlantState::MODERATE_STRESSED;
-    }
-
-    if (slug == "high_stress") {
-        return PlantState::HIGH_STRESSED;
-    }
-
-    return PlantState::HEALTHY;
+int clampDuration(int seconds) {
+    if (seconds < PUMP_MIN_SECONDS) return PUMP_MIN_SECONDS;
+    if (seconds > PUMP_MAX_SECONDS) return PUMP_MAX_SECONDS;
+    return seconds;
 }
 
 
-const char* plantStateName(PlantState state) {
+// Runs one cycle's pump, blocking. Every run passes through the safety caps
+// (minimum gap + daily volume budget) and refuses on an empty tank.
+void runPump(int cycleIndex, int requestedSeconds) {
 
-    if (state == PlantState::HEALTHY) {
-        return "HEALTHY";
+    const CycleConfig& cycle = CYCLES[cycleIndex];
+
+    int seconds = clampDuration(requestedSeconds);
+
+    // Safety caps first -- may block, or trim to the remaining daily budget.
+    const char* reason;
+    seconds = allowedWaterSeconds(cycleIndex, seconds, reason);
+    if (seconds <= 0) {
+        Serial.printf("[pump %s] SKIPPED -- %s\n", cycle.id, reason);
+        return;
     }
 
-    if (state == PlantState::MODERATE_STRESSED) {
-        return "MODERATE STRESS";
-    }
-
-    return "HIGH STRESS";
-}
-
-
-// millis() since a recorded moment, in whole seconds
-unsigned long secondsSince(unsigned long since) {
-    return (millis() - since) / 1000UL;
-}
-
-
-const char* waterSourceName(WaterSource source) {
-
-    if (source == WaterSource::REMOTE) {
-        return "backend";
-    }
-
-    if (source == WaterSource::FALLBACK) {
-        return "board fallback";
-    }
-
-    return "nothing yet";
-}
-
-
-// Runs the pump and blocks for the duration
-void runPump(int seconds, WaterSource source) {
     if (isWaterTankEmpty()) {
-        Serial.println("[pump] BLOCKED -- water tank is empty");
-        digitalWrite(RELAY_PUMP_PIN, LOW);
+        Serial.printf("[pump %s] BLOCKED -- water tank is empty\n", cycle.id);
+        digitalWrite(cycle.pumpPin, LOW);
         return;
     }
-    Serial.printf("[pump] ON for %d s -- requested by %s\n",
-                  seconds, waterSourceName(source));
 
-    digitalWrite(RELAY_PUMP_PIN, HIGH);
+    Serial.printf("[pump %s] ON for %d s (%s) -- %s\n",
+                  cycle.id, seconds, reason, cycle.name);
+
+    digitalWrite(cycle.pumpPin, HIGH);
     delay(seconds * 1000UL);
-    digitalWrite(RELAY_PUMP_PIN, LOW);
+    digitalWrite(cycle.pumpPin, LOW);
 
-    Serial.println("[pump] OFF");
+    Serial.printf("[pump %s] OFF\n", cycle.id);
 
-    lastWaterSource = source;
-    lastWaterMs = millis();
-
-    // restart fallback clock
-    dryStartMs = 0;
+    recordWatering(cycleIndex, seconds);
 }
 
 
-// Tracks how long the soil has been below the threshold without a break
-void updateDryClock(float moisture) {
+// Dashboard-driven watering: if a cycle's pump trigger is set, clear it and
+// run that pump. (Automatic, sensor-driven watering is Phase 2.)
+void handleManualPumps() {
 
-    if (moisture >= WATERING_THRESHOLD) {
-        dryStartMs = 0;
-        return;
-    }
-
-    if (dryStartMs == 0) {
-        dryStartMs = millis();
+    for (int i = 0; i < NUM_CYCLES; i++) {
+        int duration = 0;
+        if (checkCyclePump(CYCLES[i], duration)) {
+            clearCycleTrigger(CYCLES[i]);
+            runPump(i, duration);
+        }
     }
 }
 
 
-// True once the soil has been dry longer than the backend had to react
+// One full scan: read the air, read every plant, log it, and publish when
+// online. Reading always happens so the board keeps working offline.
+void scanAndPublish() {
 
-bool fallbackDue() {
-
-    if (!FALLBACK_ENABLED) {
-        return false;
-    }
-
-    if (dryStartMs == 0) {
-        return false;
-    }
-
-    return (millis() - dryStartMs) >= FALLBACK_GRACE_MS;
-}
-
-
-// The verdict the backend published. A failed read keeps whatever we had.
-void pollHealth() {
-
-    String slug = checkHealthState();
-
-    if (slug == "" || slug == healthSlug) {
-        return;
-    }
-
-    healthSlug = slug;
-
-    Serial.printf("[health] %s\n", plantStateName(plantStateFromSlug(slug)));
-}
-
-
-void logSensorReport(const SensorData& data) {
+    bool online = isWiFiConnected();
 
     Serial.println();
-    Serial.println("------------- READING -------------");
-    Serial.printf("Temperature : %.1f C\n",   data.temperature);
-    Serial.printf("Humidity    : %.1f %%\n",  data.humidity);
-    Serial.printf("Pressure    : %.1f hPa\n", data.pressure);
-    Serial.printf("Soil        : %.1f %% (raw ADC %d)\n",
-                  data.soilMoisture, data.soilRaw);
+    Serial.printf("---------------- SCAN (%s) ----------------\n",
+                  online ? "online" : "OFFLINE");
 
-    Serial.println("-----------------------------------");
-    Serial.printf("State       : %s\n",
-                  healthSlug == ""
-                      ? "waiting for the backend"
-                      : plantStateName(plantStateFromSlug(healthSlug)));
-    Serial.println("-----------------------------------");
+    EnvReading env = readEnvironment();
+    Serial.printf("Air   : %.1f C   %.0f %%RH   %.1f hPa   tank: %s\n",
+                  env.temperature, env.humidity, env.pressure,
+                  env.waterTankEmpty ? "EMPTY" : "ok");
+    if (online) publishEnvironment(env);
+
+    for (int i = 0; i < NUM_PLANTS; i++) {
+        int raw;
+        float moisture = readPlantMoisture(PLANTS[i], raw);
+
+        Serial.printf("  %-13s %5.1f %%  (raw %4d, cycle %s)\n",
+                      PLANTS[i].name, moisture, raw, CYCLES[PLANTS[i].cycle].id);
+
+        if (online) publishPlantLive(PLANTS[i], moisture, raw);
+    }
+
+    Serial.println("-------------------------------------------");
 }
 
+
+// Publish each plant's static config and clear any stale pump triggers, so a
+// leftover "true" in Firebase can't fire a pump. Runs once, after first online.
+void bootSync() {
+    for (int i = 0; i < NUM_PLANTS; i++) {
+        publishPlantConfig(PLANTS[i]);
+    }
+    for (int i = 0; i < NUM_CYCLES; i++) {
+        clearCycleTrigger(CYCLES[i]);
+    }
+    bootSyncDone = true;
+    Serial.println("[sync] plant config published, pump triggers cleared");
+}
+
+
+void startWatchdog() {
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    esp_task_wdt_config_t wdt = {
+        .timeout_ms    = WATCHDOG_TIMEOUT_S * 1000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    esp_task_wdt_init(&wdt);
+#else
+    esp_task_wdt_init(WATCHDOG_TIMEOUT_S, true);
+#endif
+    esp_task_wdt_add(NULL);
+}
 
 
 void setup() {
 
     Serial.begin(115200);
-
     delay(1000);
-
     Serial.println();
     Serial.println(DEVICE_NAME);
 
+    startWatchdog();
 
-    // LED
     initLED();
+    initWatering();   // load persisted per-cycle water counters
 
-    // Relay
-    pinMode(RELAY_PUMP_PIN, OUTPUT);
-    digitalWrite(RELAY_PUMP_PIN, LOW);
+    // Both pumps off
+    pinMode(PUMP_A_PIN, OUTPUT);
+    digitalWrite(PUMP_A_PIN, LOW);
+    pinMode(PUMP_B_PIN, OUTPUT);
+    digitalWrite(PUMP_B_PIN, LOW);
 
-    // Sensors
+    // Sensors. Keep retrying, but feed the watchdog so a missing BME280 shows a
+    // clear, repeating message instead of silently rebooting in a loop.
     while (!initSensors()) {
-        Serial.println("Sensor initialization failed.");
-        Serial.println("Retrying in 3 seconds...");
+        Serial.println("Sensor initialization failed. Retrying in 3 seconds...");
         setLED(255, 80, 0);
+        esp_task_wdt_reset();
         delay(3000);
     }
     Serial.println("Sensors ready");
 
-    // WiFi
+    // WiFi is best-effort; if it's down we still run and retry in the loop.
     Serial.println("Connecting WiFi...");
-    initWiFi();
-
-    Serial.print("IP: ");
-    Serial.println(WiFi.localIP().toString());
+    if (initWiFi()) {
+        Serial.print("IP: ");
+        Serial.println(WiFi.localIP().toString());
+    } else {
+        Serial.println("Booting offline -- will sync when WiFi returns.");
+    }
 
     lastSensorSend = millis() - SENSOR_INTERVAL;
-
 }
 
 
 void loop() {
-    int pump_duration = 0;
 
-    // WiFi
-    if (!isWiFiConnected()) {
-        setLED(255, 0, 0);
+    esp_task_wdt_reset();
+
+    // Best-effort WiFi: retry on an interval, but never block the loop waiting.
+    if (!isWiFiConnected() && millis() - lastWifiTry >= WIFI_RETRY_INTERVAL) {
+        lastWifiTry = millis();
         initWiFi();
     }
 
-
-    bool pumpTriggered = checkPump(pump_duration);
-
-    if (pumpTriggered && !haveReading) {
-        firebaseRequest(
-        "PUT",
-        "/pump/trigger.json",
-        "false");
-        pumpTriggered = false;
+    // One-time sync once we're online (handles an offline boot too).
+    if (isWiFiConnected() && !bootSyncDone) {
+        bootSync();
     }
 
-    if (pumpTriggered != lastPumpTrigger) {
-        Serial.print("[pump] trigger is now ");
-        Serial.println(pumpTriggered ? "TRUE" : "false");
-
-        if (pumpTriggered) {
-            lastRemoteMs = millis();
-        }
-
-        lastPumpTrigger = pumpTriggered;
+    // Manual pump requests (only meaningful online), polled on an interval.
+    if (isWiFiConnected() && millis() - lastPumpPoll >= PUMP_POLL_INTERVAL) {
+        lastPumpPoll = millis();
+        handleManualPumps();
     }
 
-    if (pumpTriggered) {
-        // Cleared first
-        firebaseRequest(
-        "PUT",
-        "/pump/trigger.json",
-        "false");
-        runPump(pump_duration, WaterSource::REMOTE);
-    }
-    else if (fallbackDue()) {
-        // The backend had its window and did nothing. Water anyway.
-        Serial.printf(
-            "[fallback] dry for %lu s with no backend response -- watering\n",
-            secondsSince(dryStartMs));
-        runPump(WATERING_PUMP_SECONDS, WaterSource::FALLBACK);
-    }
-
-    // Sensors every SENSOR_INTERVAL seconds
-    if (
-        millis() - lastSensorSend
-        >= SENSOR_INTERVAL
-    ) {
-        Serial.println("Reading sensors...");
-
-        SensorData data = readSensors();
-
-        // Must run before the report
-        updateDryClock(data.soilMoisture);
-        haveReading = true;
-
-        logSensorReport(data);
-
-        // Blue LED while sending
-        setLED(0, 0, 255);
-        sendSensorData(data);
-        setLED(0, 0, 0);
+    // Scan always runs; publishing happens only when online.
+    if (millis() - lastSensorSend >= SENSOR_INTERVAL) {
         lastSensorSend = millis();
+        setLED(0, 0, 255);
+        scanAndPublish();
+        setLED(0, 0, 0);
     }
-
-    // Health
-    pollHealth();
 
     delay(LOOP_INTERVAL);
 }

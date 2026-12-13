@@ -43,8 +43,9 @@ const char* wifiStatusName(wl_status_t status) {
 }
 
 
-// WiFi
-void initWiFi() {
+// WiFi. Time-bounded: returns after WIFI_CONNECT_TIMEOUT_MS even if it never
+// connects, so a down network can never freeze the control loop.
+bool initWiFi() {
 
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(DEVICE_HOSTNAME);
@@ -54,29 +55,27 @@ void initWiFi() {
 
     unsigned long attemptStart = millis();
 
-    while (WiFi.status() != WL_CONNECTED) {
+    while (WiFi.status() != WL_CONNECTED &&
+           millis() - attemptStart < WIFI_CONNECT_TIMEOUT_MS) {
         setLED(255, 0, 0);
-        delay(500);
+        delay(250);
         setLED(0, 0, 0);
-        delay(500);
-
-        wl_status_t status = WiFi.status();
-
-        Serial.printf("[wifi] %lu s: %s (status %d)\n",
-                      (millis() - attemptStart) / 1000UL,
-                      wifiStatusName(status),
-                      (int)status);
+        delay(250);
     }
 
-    Serial.println();
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.printf("[wifi] still offline after %lu s: %s -- continuing\n",
+                      (millis() - attemptStart) / 1000UL,
+                      wifiStatusName(WiFi.status()));
+        return false;
+    }
+
     Serial.printf("WiFi connected -- IP %s, %d dBm\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.RSSI());
 
     setLED(0, 255, 0);
-
-    delay(2000);
-
+    delay(500);
     setLED(0, 0, 0);
 
     // NTP. Local German time
@@ -85,6 +84,8 @@ void initWiFi() {
         "pool.ntp.org",
         "time.nist.gov"
     );
+
+    return true;
 }
 
 
@@ -102,6 +103,8 @@ String firebaseRequest(
     HTTPClient http;
 
     http.begin(String(FIREBASE_URL) + path);
+    http.setConnectTimeout(FIREBASE_TIMEOUT_MS);
+    http.setTimeout(FIREBASE_TIMEOUT_MS);
 
     if (method == "PUT" || method == "POST") {
         http.addHeader("Content-Type", "application/json");
@@ -127,6 +130,9 @@ String firebaseRequest(
 
     if (code > 0) {
         response = http.getString();
+    } else {
+        Serial.printf("[firebase] %s %s failed (%d)\n",
+                      method.c_str(), path.c_str(), code);
     }
 
     http.end();
@@ -134,112 +140,116 @@ String firebaseRequest(
     return response;
 }
 
-// Pump
-bool checkPump(int &duration) {
-    String response = firebaseRequest("GET", "/pump.json");
-    if (response == "") {
-        return false;
-    }
-    JsonDocument doc;
-    DeserializationError error =
-        deserializeJson(doc, response);
-    if (error) {
-        Serial.print("Pump JSON error: ");
-        Serial.println(error.c_str());
-        return false;
-    }
-    bool trigger = doc["trigger"] | false;
-    duration = doc["duration"] | 0;
-    if (trigger && duration > 0) {
-        return true;
-    }
-    return false;
-}
 
-// Health
-//
-// The verdict the model in Backend/main.py published. Any failure returns "",
-// which the caller reads as "nothing new" and keeps whatever it had.
-String checkHealthState() {
-
-    String response = firebaseRequest("GET", "/health/state.json");
-
-    if (response == "") {
-        return "";
-    }
-
-    JsonDocument doc;
-
-    DeserializationError error = deserializeJson(doc, response);
-
-    if (error) {
-        Serial.print("Health JSON error: ");
-        Serial.println(error.c_str());
-        return "";
-    }
-
-    const char* slug = doc.as<const char*>();
-
-    if (slug == nullptr) {
-        return "";
-    }
-
-    String value(slug);
-
-    if (value == "healthy" || value == "moderate_stress" || value == "high_stress") {
-        return value;
-    }
-
-    return "";
-}
-
-
-// Send sensors
-void sendSensorData(const SensorData& data) {
-
-    JsonDocument doc;
-
-    doc["temperature"] =
-        round(data.temperature * 10) / 10.0;
-
-    doc["humidity"] =
-        round(data.humidity * 10) / 10.0;
-
-    doc["pressure"] =
-        round(data.pressure * 10) / 10.0;
-
-    doc["soil_moisture"] =
-        round(data.soilMoisture * 10) / 10.0;
-
-    doc["soil_raw"] = data.soilRaw;
-
-    doc["water_tank_empty"] = data.waterTankEmpty;
-
+// Current UNIX time, or 0 if NTP has not answered yet.
+static unsigned long nowEpoch() {
     time_t now;
-
     time(&now);
+    return (unsigned long)now;
+}
 
-    doc["timestamp"] =
-        (unsigned long)now;
+
+// --- Publishing ---
+
+// Static plant info, so the dashboard knows each plant's cycle and thresholds.
+// Written once at boot under /plants/<id>/config, separate from live readings.
+void publishPlantConfig(const PlantConfig& plant) {
+
+    JsonDocument doc;
+    doc["name"]  = plant.name;
+    doc["cycle"] = CYCLES[plant.cycle].id;
+
+    JsonObject t = doc["thresholds"].to<JsonObject>();
+    t["criticalLow"] = plant.criticalLow;
+    t["triggerLow"]  = plant.triggerLow;
+    t["safeHigh"]    = plant.safeHigh;
+    t["hardCeiling"] = plant.hardCeiling;
 
     String json;
-
     serializeJson(doc, json);
 
-    // Current sensor values
     firebaseRequest(
         "PUT",
-        "/sensors.json",
+        String("/plants/") + plant.id + "/config.json",
+        json
+    );
+}
+
+
+void publishPlantLive(const PlantConfig& plant, float moisture, int raw) {
+
+    JsonDocument doc;
+    doc["moisture"]  = round(moisture * 10) / 10.0;
+    doc["raw"]       = raw;
+    doc["timestamp"] = nowEpoch();
+
+    String json;
+    serializeJson(doc, json);
+
+    // Current value
+    firebaseRequest(
+        "PUT",
+        String("/plants/") + plant.id + "/live.json",
         json
     );
 
     // History
     firebaseRequest(
         "POST",
-        "/history/" + String(PLANT_ID) + ".json",
+        String("/history/") + plant.id + ".json",
         json
     );
+}
 
-    Serial.println("Sent:");
-    Serial.println(json);
+
+void publishEnvironment(const EnvReading& env) {
+
+    JsonDocument doc;
+    doc["temperature"]      = round(env.temperature * 10) / 10.0;
+    doc["humidity"]         = round(env.humidity * 10) / 10.0;
+    doc["pressure"]         = round(env.pressure * 10) / 10.0;
+    doc["water_tank_empty"] = env.waterTankEmpty;
+    doc["timestamp"]        = nowEpoch();
+
+    String json;
+    serializeJson(doc, json);
+
+    firebaseRequest("PUT", "/environment.json", json);
+}
+
+
+// --- Manual pump control ---
+
+// True if the dashboard has set this cycle's pump trigger with a run duration.
+bool checkCyclePump(const CycleConfig& cycle, int& duration) {
+
+    String response = firebaseRequest(
+        "GET",
+        String("/cycles/") + cycle.id + "/pump.json"
+    );
+
+    if (response == "") {
+        return false;
+    }
+
+    JsonDocument doc;
+
+    if (deserializeJson(doc, response)) {
+        Serial.printf("[pump %s] JSON error\n", cycle.id);
+        return false;
+    }
+
+    bool trigger = doc["trigger"] | false;
+    duration     = doc["duration"] | 0;
+
+    return trigger && duration > 0;
+}
+
+
+void clearCycleTrigger(const CycleConfig& cycle) {
+    firebaseRequest(
+        "PUT",
+        String("/cycles/") + cycle.id + "/pump/trigger.json",
+        "false"
+    );
 }
