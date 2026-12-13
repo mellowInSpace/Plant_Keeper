@@ -16,18 +16,8 @@ String firebaseRequest(
 
 bool checkPump(int &duration);
 
-void sendSensorData(
-    const SensorData& data,
-    bool lampOn,
-    float effectiveLux
-);
+void sendSensorData(const SensorData& data);
 
 String checkHealthState();
-
-String checkLightMode();
-
-void sendLightMode(const char* mode);
-
-void sendLightState(const char* state);
 
 #endif

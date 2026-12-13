@@ -41,23 +41,6 @@ bool initSensors() {
 }
 
 
-// BH1750
-float readLight() {
-    Wire.beginTransmission(BH1750_ADDR);
-    Wire.write(0x10);
-    Wire.endTransmission();
-    delay(200);
-    Wire.requestFrom(BH1750_ADDR, 2);
-    if (Wire.available() < 2) {
-        return 0;
-    }
-    uint16_t raw =
-        (Wire.read() << 8) |
-        Wire.read();
-
-    return raw / 1.2;
-}
-
 // Soil moisture
 float readSoilMoisture(int &raw) {
     raw = analogRead(ADC_PIN);
@@ -79,8 +62,6 @@ SensorData readSensors() {
     data.humidity = bme.readHumidity();
     data.pressure =
         bme.readPressure() / 100.0;
-    data.light =
-        readLight();
     data.soilMoisture =
         readSoilMoisture(data.soilRaw);
     data.waterTankEmpty = isWaterTankEmpty();

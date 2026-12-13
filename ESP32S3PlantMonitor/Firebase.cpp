@@ -47,6 +47,7 @@ const char* wifiStatusName(wl_status_t status) {
 void initWiFi() {
 
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(DEVICE_HOSTNAME);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     Serial.printf("Connecting to WiFi \"%s\"\n", WIFI_SSID);
@@ -193,69 +194,8 @@ String checkHealthState() {
 }
 
 
-// Light
-//
-// Any failure here returns "auto"
-String checkLightMode() {
-
-    String response = firebaseRequest("GET", "/light/mode.json");
-
-    if (response == "") {
-        return "auto";
-    }
-
-    JsonDocument doc;
-
-    DeserializationError error = deserializeJson(doc, response);
-
-    if (error) {
-        Serial.print("Light JSON error: ");
-        Serial.println(error.c_str());
-        return "auto";
-    }
-
-    const char* mode = doc.as<const char*>();
-
-    if (mode == nullptr) {
-        return "auto";
-    }
-
-    String value(mode);
-
-    if (value == "auto" || value == "on" || value == "off") {
-        return value;
-    }
-
-    return "auto";
-}
-
-
-// Used by the board to clear its own expired manual override, the same way it
-// clears the pump trigger after acting on it.
-void sendLightMode(const char* mode) {
-    firebaseRequest(
-        "PUT",
-        "/light/mode.json",
-        String("\"") + mode + "\""
-    );
-}
-
-
-void sendLightState(const char* state) {
-    firebaseRequest(
-        "PUT",
-        "/light/state.json",
-        String("\"") + state + "\""
-    );
-}
-
-
 // Send sensors
-void sendSensorData(
-    const SensorData& data,
-    bool lampOn,
-    float effectiveLux
-) {
+void sendSensorData(const SensorData& data) {
 
     JsonDocument doc;
 
@@ -268,20 +208,12 @@ void sendSensorData(
     doc["pressure"] =
         round(data.pressure * 10) / 10.0;
 
-    doc["light"] =
-        round(data.light * 10) / 10.0;
-
     doc["soil_moisture"] =
         round(data.soilMoisture * 10) / 10.0;
 
     doc["soil_raw"] = data.soilRaw;
 
     doc["water_tank_empty"] = data.waterTankEmpty;
-
-    doc["light_effective"] =
-        round(effectiveLux * 10) / 10.0;
-
-    doc["lamp"] = lampOn;
 
     time_t now;
 

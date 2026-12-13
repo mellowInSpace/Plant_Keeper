@@ -51,13 +51,11 @@ public:
     void showBoot(const char* status, bool success, bool appendStatus = true);
     void showSensors(
         const SensorData& data,
-        float effectiveLux,
-        unsigned long ambientAt,
         unsigned long holdMs = 4000
     );
     void showTankEmptyWarning(unsigned long holdMs = 4000);
     void clearOverride();
-    void setSystemStatus(bool lampOn, unsigned long lastSyncMs);
+    void setSystemStatus(unsigned long lastSyncMs);
 private:
     Adafruit_ILI9341 tft;
 
@@ -67,16 +65,11 @@ private:
     unsigned long overrideUntil;   // 0 means "until clearOverride()"
 
     SensorData lastData;
-    float lastEffectiveLux;
-
-    // millis() at the ambient reading in lastData
-    unsigned long lastAmbientAt;
     int pumpDuration;
     int lastAnimationFrame;
     DisplayScreen lastRenderedScreen;
     const char* bootStatus;
     bool bootSuccess;
-    bool hudLampOn = false;
     unsigned long hudLastSync = 0;
 
     String logLines[6];
@@ -91,7 +84,7 @@ private:
         unsigned long intervalMs
     );
     void drawPumpingScreen(int duration);
-    void drawSensorsScreen(const SensorData& data, float effectiveLux);
+    void drawSensorsScreen(const SensorData& data);
     void drawTankEmptyScreen();
     void drawHUD(); 
     void render();

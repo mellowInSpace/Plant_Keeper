@@ -1,10 +1,7 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-import pandas as pd
-import joblib
 import requests
-import os
 import threading
 import time
 import re
@@ -19,10 +16,7 @@ FIREBASE_URL = (
     ".europe-west1.firebasedatabase.app"
 )
 
-MODEL_PATH = "Model/plant_health_rf_model.pkl"
-ENCODER_PATH = "Model/label_encoder.pkl"
-
-# Watering settings are NOT defined here. 
+# Watering settings are NOT defined here.
 # ESP32S3PlantMonitor/Config.h is the single source of truth
 # and this file parses them out of it
 CONFIG_H = (
@@ -145,28 +139,6 @@ class PumpRequest(BaseModel):
     )
 
 
-if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
-if not os.path.exists(ENCODER_PATH):
-    raise FileNotFoundError(f"Encoder not found: {ENCODER_PATH}")
-model = joblib.load(MODEL_PATH)
-label_encoder = joblib.load(ENCODER_PATH)
-
-
-# The model's class names, mapped to the slugs the board and the dashboard use.
-HEALTH_SLUGS = {
-    "Healthy": "healthy",
-    "Moderate Stress": "moderate_stress",
-    "High Stress": "high_stress",
-}
-
-
-def predict_plant_health(sensor_data):
-    input_data = pd.DataFrame([sensor_data])
-    prediction = model.predict(input_data)[0]
-    return label_encoder.inverse_transform([prediction])[0]
-
-
 # Firebase
 def read_firebase():
     response = requests.get(
@@ -191,48 +163,15 @@ def set_pump_trigger(duration):
     response.raise_for_status()
 
 
-# The board has no model of its own, so it reads this to pick the face it shows.
-def publish_health(label):
-    slug = HEALTH_SLUGS.get(label)
-
-    if slug is None:
-        print(f"Unknown model label {label!r} -- not published")
-        return
-
-    response = requests.put(
-        f"{FIREBASE_URL}/health/state.json",
-        json=slug,
-        timeout=5
-    )
-
-    response.raise_for_status()
-
-
-# Firebase -> Model Data
-def firebase_to_model_input(firebase_data):
-    sensors = firebase_data["sensors"]
-
-    return {
-        "Soil_Moisture": sensors["soil_moisture"],
-        "Ambient_Temperature": sensors["temperature"],
-        "Soil_Temperature": sensors["temperature"],
-        "Humidity": sensors["humidity"],
-        "Light_Intensity": sensors["light"],
-    }
-
-
 # Plant Status
 def get_plant_status():
     firebase_data = read_firebase()
-    sensor_data = firebase_to_model_input(firebase_data)
-    health_status = predict_plant_health(sensor_data)
 
     sensors = firebase_data.get("sensors", {})
     pump = firebase_data.get("pump", {})
 
     return {
-        "sensors": sensor_data,
-        "health": health_status,
+        "sensors": sensors,
         "pump": {
             "trigger": pump.get("trigger", False),
             "duration": pump.get("duration", 0),
@@ -334,14 +273,16 @@ def background_loop():
                 )
 
             firebase_data = read_firebase()
-            sensor_data = firebase_to_model_input(firebase_data)
-            publish_health(predict_plant_health(sensor_data))
-
-            moisture = sensor_data["Soil_Moisture"]
+            sensors = firebase_data.get("sensors", {})
             pump = firebase_data.get("pump", {})
             pump_trigger = pump.get("trigger", False)
-            sensors = firebase_data.get("sensors", {})
             water_tank_empty = sensors.get("water_tank_empty", False)
+
+            moisture = sensors.get("soil_moisture")
+            if moisture is None:
+                print("No soil_moisture reading yet -- skipping watering check.")
+                time.sleep(UPDATE_INTERVAL_SECONDS)
+                continue
             if water_tank_empty:
                 print("Tank is empty -- automatic watering skipped.")
             elif moisture < SOIL_MOISTURE_THRESHOLD:
@@ -366,7 +307,7 @@ def start_background_tasks():
         daemon=True
     )
     thread.start()
-    print("Health prediction and automatic watering started.")
+    print("Automatic watering loop started.")
 
     if firmware_config_ok:
         print(

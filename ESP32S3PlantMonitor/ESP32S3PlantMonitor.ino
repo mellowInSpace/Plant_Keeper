@@ -138,139 +138,6 @@ bool fallbackDue() {
 }
 
 
-// ---- light ----
-//
-// The sensor's only job here is to turn off (to veto) the lamp when the room is
-// already bright enough that running it would be pointless.
-
-enum class LightMode { AUTO, MANUAL_ON, MANUAL_OFF };
-
-LightMode lightMode = LightMode::AUTO;
-
-// When the current manual override was first seen, so MANUAL_ON can expire.
-unsigned long lightManualMs = 0;
-
-bool lightIsOn = false;
-
-// millis() at the last relay change, or 0 if it has not moved since boot --
-// which lets the very first switch happen immediately instead of waiting out
-// a cooldown that never started.
-unsigned long lightSwitchedMs = 0;
-
-bool lightVetoed = false;
-
-// False until NTP answers. Without a clock there is no photoperiod to be in,
-// and the board holds the lamp off rather than guessing the hour.
-bool lightTimeKnown = false;
-
-// The last ambient reading. Ambient means the natural ambient lux without the light strip.
-float lastAmbientLux = 0;
-
-// The last effective reading: ambient plus the lamp, when the lamp was on.
-// This is what the plant receives.
-// This number is reported, but not used for controlling
-float lastEffectiveLux = 0;
-
-// When ambient was last actually measured
-// 0 means never (so the first cycle always measures)
-unsigned long lastAmbientMs = 0;
-
-
-bool inPhotoperiod(int hour) {
-    return hour >= LIGHT_HOUR_START && hour < LIGHT_HOUR_END;
-}
-
-
-bool lightCooldownActive() {
-
-    if (lightSwitchedMs == 0) {
-        return false;
-    }
-
-    return (millis() - lightSwitchedMs) < LIGHT_COOLDOWN_MS;
-}
-
-
-// True once ambient has actually been measured at least once. The dip schedule
-// and the startup gate both hang off this, because they are the same question:
-// has this board ever seen what the room looks like?
-bool haveAmbient() {
-    return lastAmbientMs != 0;
-}
-
-
-// True when ambient is due to be measured again rather than carried forward.
-// See LIGHT_AMBIENT_MS in Config.h: if that interval is too often, it may wear off the relay.
-bool ambientDue() {
-
-    if (!haveAmbient()) {
-        return true;
-    }
-
-    return (millis() - lastAmbientMs) >= LIGHT_AMBIENT_MS;
-}
-
-
-// Two light numbers
-//
-//   effective -- what the plant is receiving right now, lamp included
-//   ambient   -- the room on its own, which needs the lamp switched off
-//
-// The control rule needs ambient
-SensorData readSensorsWithLight(float& effectiveLux) {
-
-    SensorData data = readSensors();
-
-    // Lamp dark already: this one reading is both numbers, for free.
-    if (!lightIsOn) {
-        effectiveLux = data.light;
-        lastAmbientLux = data.light;
-        lastAmbientMs = millis();
-        return data;
-    }
-
-    // Lamp on, so what was just read includes it.
-    effectiveLux = data.light;
-
-    if (!ambientDue()) {
-        data.light = lastAmbientLux;
-        return data;
-    }
-
-    digitalWrite(RELAY_LIGHT_PIN, LOW);
-    delay(LIGHT_SETTLE_MS);
-
-    // Discarded: this conversion may have started while the lamp was lit.
-    readLight();
-
-    data.light = readLight();
-
-    digitalWrite(RELAY_LIGHT_PIN, HIGH);
-
-    lastAmbientLux = data.light;
-    lastAmbientMs = millis();
-
-    return data;
-}
-
-
-void updateLightVeto(float ambientLux) {
-
-    if (!lightVetoed && ambientLux > LIGHT_VETO_LUX) {
-        lightVetoed = true;
-        Serial.printf("[light] ambient %.1f lx > %.1f -- lamp not worth running\n",
-                      ambientLux, LIGHT_VETO_LUX);
-        return;
-    }
-
-    if (lightVetoed && ambientLux < LIGHT_VETO_CLEAR_LUX) {
-        lightVetoed = false;
-        Serial.printf("[light] ambient %.1f lx < %.1f -- veto lifted\n",
-                      ambientLux, LIGHT_VETO_CLEAR_LUX);
-    }
-}
-
-
 // The face follows the backend's verdict. A failed read leaves the last one up
 // rather than reverting to a happy face the model never asked for.
 void pollHealth() {
@@ -291,217 +158,13 @@ void pollHealth() {
 }
 
 
-void pollLightMode() {
-
-    String mode = checkLightMode();
-
-    LightMode wanted = LightMode::AUTO;
-
-    if (mode == "on") {
-        wanted = LightMode::MANUAL_ON;
-    }
-    else if (mode == "off") {
-        wanted = LightMode::MANUAL_OFF;
-    }
-
-    if (wanted == lightMode) {
-        return;
-    }
-
-    Serial.printf("[light] mode is now %s\n", mode.c_str());
-
-    lightMode = wanted;
-    lightManualMs = millis();
-    lightSwitchedMs = 0;
-}
-
-
-// A manual ON reverts to auto by itself, and the board clears the flag in
-// Firebase the same way it clears the pump trigger after acting on it.
-void expireLightManual() {
-
-    if (lightMode != LightMode::MANUAL_ON) {
-        return;
-    }
-
-    if ((millis() - lightManualMs) < LIGHT_MANUAL_MS) {
-        return;
-    }
-
-    Serial.println("[light] manual ON expired -- back to auto");
-
-    lightMode = LightMode::AUTO;
-    sendLightMode("auto");
-}
-
-
-// The whole rule, in one place: time decides, the sensor only vetoes.
-bool lightShouldBeOn() {
-
-    if (!LIGHT_CONTROL_ENABLED) {
-        return false;
-    }
-
-    if (lightMode == LightMode::MANUAL_OFF) {
-        return false;
-    }
-
-    if (lightMode == LightMode::MANUAL_ON) {
-        return true;
-    }
-
-    struct tm now;
-
-    if (!getLocalTime(&now, 10)) {
-        lightTimeKnown = false;
-        return false;
-    }
-
-    lightTimeKnown = true;
-
-    if (!haveAmbient()) {
-        return false;
-    }
-
-    if (!inPhotoperiod(now.tm_hour)) {
-        return false;
-    }
-
-    return !lightVetoed;
-}
-
-
-void applyLight(bool wanted) {
-
-    if (wanted == lightIsOn) {
-        return;
-    }
-
-    if (lightCooldownActive()) {
-        return;
-    }
-
-    digitalWrite(RELAY_LIGHT_PIN, wanted ? HIGH : LOW);
-
-    lightIsOn = wanted;
-    lightSwitchedMs = millis();
-
-    Serial.printf("[light] lamp %s\n", wanted ? "ON" : "OFF");
-}
-
-
-// This is what the board reports back to Firebase
-const char* lightStateSlug() {
-
-    if (lightIsOn) {
-        return "on";
-    }
-
-    if (lightMode == LightMode::AUTO && !lightTimeKnown) {
-        return "no_time";
-    }
-
-    return "off";
-}
-
-
-// Only written when it changes
-// This loop only runs every couple of seconds
-void publishLightState() {
-
-    static String lastPublished = "";
-
-    String slug = lightStateSlug();
-
-    if (slug == lastPublished) {
-        return;
-    }
-
-    sendLightState(slug.c_str());
-    lastPublished = slug;
-}
-
-
-String lightSummary() {
-
-    if (lightMode == LightMode::MANUAL_ON) {
-        return String("ON (manual, ")
-             + ((LIGHT_MANUAL_MS - (millis() - lightManualMs)) / 1000UL)
-             + " s left)";
-    }
-
-    if (lightMode == LightMode::MANUAL_OFF) {
-        return "off (manual)";
-    }
-
-    struct tm now;
-
-    if (!getLocalTime(&now, 10)) {
-        return "off (auto, NO CLOCK)";
-    }
-
-    char clock[6];
-    strftime(clock, sizeof(clock), "%H:%M", &now);
-
-    if (!haveAmbient()) {
-        return String("off (auto, ") + clock + ", no light reading yet)";
-    }
-
-    String why;
-
-    if (!inPhotoperiod(now.tm_hour)) {
-        why = String("outside ") + LIGHT_HOUR_START + "-" + LIGHT_HOUR_END;
-    }
-    else if (lightVetoed) {
-        why = String("vetoed, room ") + String(lastAmbientLux, 0) + " lx";
-    }
-    else {
-        why = String("window ") + LIGHT_HOUR_START + "-" + LIGHT_HOUR_END;
-    }
-
-    if (lightCooldownActive()) {
-        why += String(", cooldown ")
-             + ((LIGHT_COOLDOWN_MS - (millis() - lightSwitchedMs)) / 1000UL)
-             + " s left";
-    }
-
-    return String(lightIsOn ? "ON" : "off")
-         + " (auto, " + clock + ", " + why + ")";
-}
-
-
-// One line for the pump: what it is doing, and who last made it do something.
-String pumpSummary(bool pumpTriggered, int pumpSeconds) {
-
-    if (pumpTriggered) {
-        return String("RUNNING ") + pumpSeconds + " s";
-    }
-
-    String state = "idle";
-
-    if (dryStartMs != 0 && FALLBACK_ENABLED) {
-        state += String(" (dry ") + secondsSince(dryStartMs)
-               + "/" + (FALLBACK_GRACE_MS / 1000UL) + " s)";
-    }
-
-    if (lastWaterSource != WaterSource::NONE) {
-        state += String(", last ") + waterSourceName(lastWaterSource)
-               + " " + secondsSince(lastWaterMs) + " s ago";
-    }
-
-    return state;
-}
-
-void logSensorReport(const SensorData& data, bool pumpTriggered, int pumpSeconds) {
+void logSensorReport(const SensorData& data) {
 
     Serial.println();
     Serial.println("------------- READING -------------");
     Serial.printf("Temperature : %.1f C\n",   data.temperature);
     Serial.printf("Humidity    : %.1f %%\n",  data.humidity);
     Serial.printf("Pressure    : %.1f hPa\n", data.pressure);
-    Serial.printf("Light       : %.1f lx (ambient, %lu s ago)\n",
-                  data.light, secondsSince(lastAmbientMs));
-    Serial.printf("At plant    : %.1f lx\n",  lastEffectiveLux);
     Serial.printf("Soil        : %.1f %% (raw ADC %d)\n",
                   data.soilMoisture, data.soilRaw);
 
@@ -510,8 +173,6 @@ void logSensorReport(const SensorData& data, bool pumpTriggered, int pumpSeconds
                   healthSlug == ""
                       ? "waiting for the backend"
                       : plantStateName(plantStateFromSlug(healthSlug)));
-    Serial.printf("Lamp        : %s\n",
-                  lightSummary().c_str());
     Serial.println("-----------------------------------");
 }
 
@@ -524,7 +185,7 @@ void setup() {
     delay(1000);
 
     Serial.println();
-    Serial.println("Plant Monitor");
+    Serial.println(DEVICE_NAME);
 
 
     // LED
@@ -534,8 +195,6 @@ void setup() {
     pinMode(RELAY_PUMP_PIN, OUTPUT);
     digitalWrite(RELAY_PUMP_PIN, LOW);
 
-    pinMode(RELAY_LIGHT_PIN, OUTPUT);
-    digitalWrite(RELAY_LIGHT_PIN, LOW);
     display.begin();
     display.showBoot("Display ready", true);
 
@@ -564,7 +223,7 @@ void setup() {
 
     // Fetch the IP address and format it into a string
     String ipStatus = "IP: " + WiFi.localIP().toString();
-    
+
     // Display the IP on the screen and hold it long enough to read
     display.showBoot(ipStatus.c_str(), true);
     delay(1000);
@@ -634,24 +293,20 @@ void loop() {
         display.showScanning();
         display.updateFor(SCAN_SCREEN_MS);
 
-        // data.light is ambient
-        SensorData data =
-            readSensorsWithLight(lastEffectiveLux);
-
-        updateLightVeto(data.light);
+        SensorData data = readSensors();
 
         // Must run before the report
         updateDryClock(data.soilMoisture);
         haveReading = true;
 
-        logSensorReport(data, lastPumpTrigger, pump_duration);
+        logSensorReport(data);
 
         // Show what was just measured, then fall back to the face on its own.
-        display.showSensors(data, lastEffectiveLux, lastAmbientMs, SENSOR_SCREEN_MS);
+        display.showSensors(data, SENSOR_SCREEN_MS);
 
         // Blue LED while sending
         setLED(0, 0, 255);
-        sendSensorData(data, lightIsOn, lastEffectiveLux);
+        sendSensorData(data);
         setLED(0, 0, 0);
         lastSensorSend = millis();
     }
@@ -659,12 +314,7 @@ void loop() {
     // Health
     pollHealth();
 
-    // Light
-    pollLightMode();
-    expireLightManual();
-    applyLight(lightShouldBeOn());
-    publishLightState();
-    display.setSystemStatus(lightIsOn, lastSensorSend);
+    display.setSystemStatus(lastSensorSend);
     // Keeps the screen animating instead of freezing on one frame.
     display.updateFor(LOOP_INTERVAL);
 }

@@ -40,8 +40,6 @@ Display::Display()
       plantState(PlantState::HEALTHY),
       activeScreen(DisplayScreen::BOOT),
       overrideUntil(0),
-      lastEffectiveLux(0),
-      lastAmbientAt(0),
       pumpDuration(0),
       lastAnimationFrame(-1),
       lastRenderedScreen(DisplayScreen::NONE),
@@ -246,34 +244,7 @@ void Display::drawPumpingScreen(int duration) {
     }
 }
 
-// How long ago a reading was taken, short enough to be at the end of a row: "8s", "4m", "2h"
-static void formatAge(unsigned long sinceMs, char* out, size_t size) {
-
-    if (sinceMs == 0) {
-        snprintf(out, size, "--");
-        return;
-    }
-
-    unsigned long seconds = (millis() - sinceMs) / 1000UL;
-
-    if (seconds < 60) {
-        snprintf(out, size, "%lus", seconds);
-        return;
-    }
-
-    if (seconds < 3600) {
-        snprintf(out, size, "%lum", seconds / 60UL);
-        return;
-    }
-
-    snprintf(out, size, "%luh", seconds / 3600UL);
-}
-
-
-void Display::drawSensorsScreen(
-    const SensorData& data,
-    float effectiveLux
-) {
+void Display::drawSensorsScreen(const SensorData& data) {
     tft.setTextColor(ILI9341_BLACK);
     tft.setTextSize(3);
     drawCentered("SENSOR DATA", 15);
@@ -332,23 +303,7 @@ void Display::drawSensorsScreen(
     tft.fillRect(rightCol, y + 18, soilFill, 6, soilColor);
     y += spacing;
 
-    // 4. Light 
-    uint16_t lightColor =
-    (effectiveLux >= LIGHT_MIN)
-        ? ILI9341_DARKGREEN
-        : ILI9341_RED;
-    tft.setTextColor(ILI9341_DARKGREY);
-    tft.setCursor(leftCol, y); tft.print("Light:");
-    tft.setTextColor(lightColor);
-    snprintf(buffer, sizeof(buffer), "%.0f lx", effectiveLux);
-    tft.setCursor(rightCol, y); tft.print(buffer);
-    
-    // Assuming 2500 lux as a rough maximum for the bar chart scaling
-    int lightFill = constrain((effectiveLux / 2500.0) * barW, 0, barW);
-    tft.drawRect(rightCol, y + 18, barW, 6, ILI9341_BLACK);
-    tft.fillRect(rightCol, y + 18, lightFill, 6, lightColor);
-
-    // 5. Water Tank Warning Overlay (Overrides bottom section if empty)
+    // 4. Water Tank Warning Overlay (Overrides bottom section if empty)
     if (data.waterTankEmpty) {
         tft.fillRect(0, 205, tft.width(), 35, ILI9341_RED);
         tft.setTextColor(ILI9341_WHITE);
@@ -412,15 +367,11 @@ void Display::showPumping(int duration) {
 
 void Display::showSensors(
     const SensorData& data,
-    float effectiveLux,
-    unsigned long ambientAt,
     unsigned long holdMs
 ) {
     activeScreen = DisplayScreen::SENSORS;
     overrideUntil = millis() + holdMs;
     lastData = data;
-    lastEffectiveLux = effectiveLux;
-    lastAmbientAt = ambientAt;
     render();
 }
 
@@ -460,10 +411,7 @@ void Display::render() {
             break;
 
         case DisplayScreen::SENSORS:
-            drawSensorsScreen(
-                lastData,
-                lastEffectiveLux
-            );
+            drawSensorsScreen(lastData);
             break;
         case DisplayScreen::BOOT:
                     // Replaced the static screen with the dynamic terminal
@@ -575,13 +523,8 @@ void Display::drawTerminalScreen(const char* title) {
         }
     }
 }
-void Display::setSystemStatus(bool lampOn, unsigned long lastSyncMs) {
-    bool changed = (hudLampOn != lampOn);
-    hudLampOn = lampOn;
-    
-    if (changed && activeScreen == DisplayScreen::FACE) {
-        lastAnimationFrame = -1; 
-    }
+void Display::setSystemStatus(unsigned long lastSyncMs) {
+    hudLastSync = lastSyncMs;
 }
 void Display::drawHUD() {
     // 1. Draw Top Bar (Dark Grey)
@@ -661,15 +604,6 @@ void Display::drawHUD() {
                 tft.setTextColor(ILI9341_RED); tft.print("CRIT"); break;
         }
     }
-
-    // Bottom Right: Lamp Status
-    char botBuf[16];
-    snprintf(botBuf, sizeof(botBuf), "Lamp: %s", hudLampOn ? "ON" : "OFF");
-    
-    tft.getTextBounds(botBuf, 0, tft.height() - 25, &x1, &y1, &w, &h);
-    tft.setCursor(tft.width() - w - 5, tft.height() - 25);
-    tft.setTextColor(ILI9341_BLACK);
-    tft.print(botBuf);
 }
 
 void Display::drawTankEmptyScreen() {
