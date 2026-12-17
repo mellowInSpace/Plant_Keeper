@@ -18,4 +18,9 @@ int allowedWaterSeconds(int cycleIndex, int requestedSeconds, const char*& reaso
 // Record that a cycle just ran its pump for `seconds`, and persist.
 void recordWatering(int cycleIndex, int seconds);
 
+// Reporting getters: when this cycle last watered (seconds, 0 = never) and how
+// many pump-seconds it has used in the current rolling-24 h budget window.
+unsigned long lastWateredEpoch(int cycleIndex);
+int           secondsUsedToday(int cycleIndex);
+
 #endif

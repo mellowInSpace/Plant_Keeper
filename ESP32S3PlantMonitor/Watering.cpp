@@ -25,6 +25,17 @@ static bool haveClock() {
     return nowEpoch() > 1609459200UL;
 }
 
+// Seconds used for the cap math. Prefer the real wall clock (survives reboots
+// via the persisted epoch), but fall back to the board's monotonic uptime
+// (millis) when there is no NTP sync -- so the safety caps still work completely
+// offline. The uptime fallback resets on reboot (the daily budget then starts
+// fresh) and wraps after ~49 days; both are acceptable backstops, but a wall
+// clock (WiFi or an RTC module) gives a true calendar-day cap.
+static uint32_t nowSeconds() {
+    if (haveClock()) return (uint32_t)nowEpoch();
+    return (uint32_t)(millis() / 1000UL);
+}
+
 static void persist(int i) {
     String k = String("c") + i;
     prefs.putULong((k + "ws").c_str(), state[i].windowStart);
@@ -60,14 +71,10 @@ int allowedWaterSeconds(int cycleIndex, int requestedSeconds, const char*& reaso
         return 0;
     }
 
-    // No wall clock -> can't track caps. Fail open (plants still need water);
-    // the single-run clamp in runPump still bounds one pulse.
-    if (!haveClock()) {
-        reason = "no clock, caps skipped";
-        return requestedSeconds;
-    }
-
-    unsigned long now = nowEpoch();
+    // Time base is the wall clock when available, else uptime (see nowSeconds).
+    // This keeps the gap + daily cap enforced even with no WiFi -- the backstop
+    // that stops a stuck "dry" sensor from pumping non-stop while unattended.
+    unsigned long now = nowSeconds();
     rollWindow(cycleIndex, now);
 
     // Minimum gap between waterings
@@ -93,12 +100,17 @@ int allowedWaterSeconds(int cycleIndex, int requestedSeconds, const char*& reaso
 }
 
 void recordWatering(int cycleIndex, int seconds) {
-    if (!haveClock()) {
-        return;
-    }
-    unsigned long now = nowEpoch();
+    unsigned long now = nowSeconds();
     rollWindow(cycleIndex, now);
     state[cycleIndex].secondsUsed += seconds;
     state[cycleIndex].lastWater = now;
     persist(cycleIndex);
+}
+
+unsigned long lastWateredEpoch(int cycleIndex) {
+    return state[cycleIndex].lastWater;
+}
+
+int secondsUsedToday(int cycleIndex) {
+    return state[cycleIndex].secondsUsed;
 }

@@ -3,6 +3,7 @@
 #include "Led.h"
 
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <time.h>
@@ -100,9 +101,32 @@ String firebaseRequest(
     const String& data
 ) {
 
-    HTTPClient http;
+    // Firebase is HTTPS, so the request needs a TLS client. setInsecure() skips
+    // certificate validation -- fine for a hobby project against your own DB,
+    // but it does mean the connection isn't verified (pin the root CA later if
+    // you want it fully locked down). Both client and http are static, and the
+    // connection is kept alive (setReuse) so repeated requests to the same host
+    // reuse ONE TLS session instead of doing a slow handshake every time -- the
+    // handshake-per-request was the main cause of the read timeouts.
+    static WiFiClientSecure client;
+    static bool clientReady = false;
+    if (!clientReady) {
+        client.setInsecure();
+        clientReady = true;
+    }
 
-    http.begin(String(FIREBASE_URL) + path);
+    static HTTPClient http;
+    http.setReuse(true);
+
+    // Append the auth token (?auth=...) so a locked-down database accepts us.
+    // Empty token -> no query string, which only works on public rules.
+    String url = String(FIREBASE_URL) + path;
+    if (strlen(FIREBASE_AUTH_TOKEN) > 0) {
+        url += "?auth=";
+        url += FIREBASE_AUTH_TOKEN;
+    }
+
+    http.begin(client, url);
     http.setConnectTimeout(FIREBASE_TIMEOUT_MS);
     http.setTimeout(FIREBASE_TIMEOUT_MS);
 
@@ -176,11 +200,13 @@ void publishPlantConfig(const PlantConfig& plant) {
 }
 
 
-void publishPlantLive(const PlantConfig& plant, float moisture, int raw) {
+void publishPlantLive(const PlantConfig& plant, float moisture, int raw,
+                      const char* fault) {
 
     JsonDocument doc;
     doc["moisture"]  = round(moisture * 10) / 10.0;
     doc["raw"]       = raw;
+    doc["fault"]     = fault;        // "" when the sensor looks healthy
     doc["timestamp"] = nowEpoch();
 
     String json;
@@ -209,12 +235,35 @@ void publishEnvironment(const EnvReading& env) {
     doc["humidity"]         = round(env.humidity * 10) / 10.0;
     doc["pressure"]         = round(env.pressure * 10) / 10.0;
     doc["water_tank_empty"] = env.waterTankEmpty;
+    doc["env_sensor_ok"]    = env.airSensorOk;
     doc["timestamp"]        = nowEpoch();
 
     String json;
     serializeJson(doc, json);
 
     firebaseRequest("PUT", "/environment.json", json);
+}
+
+
+void publishCycleStatus(const CycleConfig& cycle,
+                        unsigned long lastWatered, int secondsUsedToday) {
+
+    JsonDocument doc;
+    doc["lastWatered"]      = lastWatered;        // epoch seconds, 0 = never
+    doc["secondsUsedToday"] = secondsUsedToday;   // of the daily budget
+    doc["timestamp"]        = nowEpoch();
+
+    String json;
+    serializeJson(doc, json);
+
+    firebaseRequest("PUT", String("/cycles/") + cycle.id + "/status.json", json);
+}
+
+
+void publishBoardState(const char* stateStr) {
+    // A bare JSON string value, e.g. "running" -> needs the surrounding quotes.
+    firebaseRequest("PUT", "/control/boardState.json",
+                    String("\"") + stateStr + "\"");
 }
 
 
@@ -252,4 +301,22 @@ void clearCycleTrigger(const CycleConfig& cycle) {
         String("/cycles/") + cycle.id + "/pump/trigger.json",
         "false"
     );
+}
+
+
+bool checkSystemEnabled(bool defaultVal) {
+
+    String response = firebaseRequest("GET", "/control/enabled.json");
+
+    // Missing node ("null") or a failed/empty read -> keep the last-known state.
+    if (response == "" || response == "null") {
+        return defaultVal;
+    }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, response)) {
+        return defaultVal;
+    }
+
+    return doc.as<bool>();
 }

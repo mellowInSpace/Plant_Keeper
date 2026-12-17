@@ -12,6 +12,13 @@
 #define FIREBASE_URL \
   "https://plant-health-monitor-esp32-default-rtdb.europe-west1.firebasedatabase.app"
 
+// Auth token appended as ?auth=... so a locked-down database still accepts the
+// board. Defined in Secrets.h; defaulted empty here so it always compiles. An
+// empty token sends no ?auth= and only works while the DB rules are public.
+#ifndef FIREBASE_AUTH_TOKEN
+#define FIREBASE_AUTH_TOKEN ""
+#endif
+
 // Device identity
 #define DEVICE_NAME     "P.I.X.A.L."  // shown in the serial log
 #define DEVICE_HOSTNAME "PIXAL"        // WiFi hostname: no dots (a DNS label)
@@ -31,12 +38,23 @@
 
 #define WATER_LEVEL_PIN  27   // float switch, LOW = tank empty
 
-#define I2C_SDA          21   // BME280 (shared air temperature + humidity)
-#define I2C_SCL          22
+// Air temperature + humidity sensor: DHT22 (white vented shell) or DHT11 (blue),
+// a 3-pin module (+ / OUT / -). OUT is a single digital data line.
+#define DHT_PIN          4      // sensor OUT -> GPIO4  (board label "D4")
+#define DHT_TYPE         DHT22  // white shell = DHT22; if yours is blue, use DHT11
 
 // --- Shared environment comfort band (all plants share one air sensor) --
 #define TEMP_MIN         12.0   // degrees C
 #define TEMP_MAX         35.0
+
+// --- Fault detection ----------------------------------------------------
+// A soil raw reading pinned to either rail isn't a real moisture value -- the
+// sensor is disconnected or shorted. Report it as a fault instead of acting on
+// it. (12-bit ADC range is 0..4095.)
+#define SOIL_RAW_FAULT_LOW    40     // raw <= this: dead / shorted sensor
+#define SOIL_RAW_FAULT_HIGH   4055   // raw >= this: disconnected / open sensor
+// Consecutive failed DHT reads before the air sensor is flagged faulty.
+#define DHT_FAULT_STREAK      5
 
 // --- Watering -----------------------------------------------------------
 // Per-plant moisture thresholds live in the plant table (Plants.cpp).
@@ -54,6 +72,16 @@
 #define DAILY_CAP_SECONDS   120      // max total pump-seconds per cycle per rolling 24 h
 #define MIN_WATER_GAP_SEC    60UL    // min seconds between waterings of one cycle
 
+// --- Autonomous watering (Phase 2) --------------------------------------
+// When 1, the board decides on its own when to water, from the soil readings,
+// with NO WiFi needed. Each sensor cycle it checks every plant; if one is below
+// its triggerLow and no sibling on that same pump is at its hardCeiling, it runs
+// that pump for one dose (WATERING_PUMP_SECONDS), bounded by the safety caps
+// above. Leave this 0 until the pumps are bench-tested AND you have done a
+// supervised multi-day soak test to tune the dose + thresholds -- then set it
+// to 1 for the unattended run.
+#define AUTO_WATER_ENABLED   0
+
 // Local time zone for timestamps. Accounts for Germany's DST rules
 #define TZ_GERMANY "CET-1CEST,M3.5.0,M10.5.0/3"
 
@@ -62,7 +90,7 @@
 // board; the control loop keeps running offline and retries periodically.
 #define WIFI_CONNECT_TIMEOUT_MS 20000UL  // give up a connect attempt after 20 s
 #define WIFI_RETRY_INTERVAL     30000UL  // wait 30 s between reconnect attempts
-#define FIREBASE_TIMEOUT_MS      4000    // per HTTP request (connect + read)
+#define FIREBASE_TIMEOUT_MS      8000    // per HTTP request (connect + read); TLS is slow
 
 // Hardware watchdog: reboot if the loop ever hangs. Must exceed the longest
 // blocking call (a pump run, PUMP_MAX_SECONDS).
